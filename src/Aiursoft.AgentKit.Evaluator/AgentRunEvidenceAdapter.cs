@@ -10,6 +10,23 @@ public sealed record EvaluationStepIdentity(
     string? ContextId = null);
 
 /// <summary>
+/// Options controlling how <see cref="AgentRunEvidenceAdapter"/> extracts evaluation evidence
+/// from an <see cref="AgentRunResult"/>.
+/// </summary>
+/// <param name="TranscriptStartIndex">
+/// Zero-based index in <see cref="AgentRunResult.Transcript"/> where the evaluated run begins
+/// (for example, the length of <see cref="AgentRunRequest.InitialMessages"/> in multi-turn conversations).
+/// </param>
+/// <param name="IncludeRejected">
+/// When <see langword="true"/> (default), <see cref="ToolOutcome.Rejected"/> traces are included in
+/// <see cref="EvaluationStepEvidence.Tools"/>. Set to <see langword="false"/> for approval workflows
+/// where rejected proposals must not count as executed tool calls.
+/// </param>
+public sealed record AgentRunEvidenceOptions(
+    int TranscriptStartIndex = 0,
+    bool IncludeRejected = true);
+
+/// <summary>
 /// Converts a provider-neutral AgentKit run into deterministic evaluation evidence.
 /// Applications own state capture and fixture definitions; this adapter only preserves
 /// agent-call correlation and terminal behavior.
@@ -20,29 +37,36 @@ public static class AgentRunEvidenceAdapter
         EvaluationStepIdentity identity,
         AgentRunResult run,
         JToken state,
-        TimeSpan elapsed)
+        TimeSpan elapsed,
+        AgentRunEvidenceOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(identity);
         ArgumentNullException.ThrowIfNull(run);
-        var calls = run.Transcript
-            .SelectMany(message => message.ToolCalls)
-            .ToDictionary(call => call.Id, call => call, StringComparer.Ordinal);
-        var results = run.Results.ToDictionary(result => result.CallId, result => result, StringComparer.Ordinal);
-        ValidateCorrelations(calls, results, run.Traces);
+        ArgumentNullException.ThrowIfNull(state);
 
-        var traces = run.Traces.Select(trace =>
+        var effectiveOptions = options ?? new AgentRunEvidenceOptions();
+        if (effectiveOptions.TranscriptStartIndex < 0 || effectiveOptions.TranscriptStartIndex > run.Transcript.Count)
         {
-            var call = calls[trace.CallId];
-            var result = results[trace.CallId];
-            return new EvaluationToolTrace(
-                trace.ToolName,
-                call.Arguments.DeepClone(),
-                result.Output?.DeepClone() ?? JValue.CreateNull(),
-                run.Iterations,
-                trace.Duration,
-                trace.CallId,
-                result.Outcome);
-        }).ToArray();
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                $"TranscriptStartIndex ({effectiveOptions.TranscriptStartIndex}) must be between 0 and {run.Transcript.Count}.");
+        }
+
+        var proposedCalls = ExtractProposedCalls(run.Transcript, effectiveOptions.TranscriptStartIndex);
+        var correlatedResults = CorrelateResults(proposedCalls, run.Results);
+        var correlatedTraces = CorrelateTraces(correlatedResults, run.Traces);
+
+        var traces = correlatedTraces
+            .Where(item => effectiveOptions.IncludeRejected || item.Result.Outcome != ToolOutcome.Rejected)
+            .Select(item => new EvaluationToolTrace(
+                item.Trace.ToolName,
+                item.Call.Arguments.DeepClone(),
+                item.Result.Output?.DeepClone() ?? JValue.CreateNull(),
+                item.Iteration,
+                item.Trace.Duration,
+                item.Trace.CallId,
+                item.Result.Outcome))
+            .ToArray();
 
         var valid = run.Outcome == AgentRunOutcome.Completed;
         return new EvaluationStepEvidence(
@@ -58,8 +82,10 @@ public static class AgentRunEvidenceAdapter
             valid ? null : FormatFailureError(run));
     }
 
-    private static string FormatFailureError(AgentRunResult run)
+    public static string FormatFailureError(AgentRunResult run)
     {
+        ArgumentNullException.ThrowIfNull(run);
+
         if (run.Failure is not { } failure)
             return $"Agent run ended with outcome '{run.Outcome}'.";
 
@@ -83,24 +109,95 @@ public static class AgentRunEvidenceAdapter
         return new EvaluationEvidence(steps.ToArray(), valid, error);
     }
 
-    private static void ValidateCorrelations(
-        IReadOnlyDictionary<string, ToolCall> calls,
-        IReadOnlyDictionary<string, ToolResult> results,
-        IReadOnlyList<ToolTrace> traces)
+    private static List<ProposedCall> ExtractProposedCalls(
+        IReadOnlyList<TranscriptMessage> transcript,
+        int startIndex)
     {
-        if (calls.Count != calls.Keys.Distinct(StringComparer.Ordinal).Count())
-            throw new ArgumentException("The run transcript contains duplicate tool call identifiers.", nameof(calls));
-        foreach (var result in results.Values)
+        var proposed = new List<ProposedCall>();
+        var iteration = 0;
+
+        for (var messageIndex = startIndex; messageIndex < transcript.Count; messageIndex++)
         {
-            if (!calls.TryGetValue(result.CallId, out var call) || !string.Equals(call.Name, result.Name, StringComparison.Ordinal))
+            var message = transcript[messageIndex];
+            if (message.Role != TranscriptRole.Assistant) continue;
+            iteration++;
+
+            var turnCalls = message.ToolCalls;
+            if (turnCalls.Count == 0) continue;
+
+            var seenInTurn = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var call in turnCalls)
+            {
+                if (!seenInTurn.Add(call.Id))
+                    throw new ArgumentException("The run transcript contains duplicate tool call identifiers within a single assistant turn.", nameof(transcript));
+
+                proposed.Add(new ProposedCall(iteration, call));
+            }
+        }
+
+        return proposed;
+    }
+
+    private static List<CorrelatedResult> CorrelateResults(
+        IReadOnlyList<ProposedCall> proposedCalls,
+        IReadOnlyList<ToolResult> results)
+    {
+        var correlated = new List<CorrelatedResult>(results.Count);
+        var callCursor = 0;
+
+        foreach (var result in results)
+        {
+            var matched = false;
+            while (callCursor < proposedCalls.Count)
+            {
+                var candidate = proposedCalls[callCursor++];
+                if (string.Equals(candidate.Call.Id, result.CallId, StringComparison.Ordinal) &&
+                    string.Equals(candidate.Call.Name, result.Name, StringComparison.Ordinal))
+                {
+                    correlated.Add(new CorrelatedResult(candidate.Iteration, candidate.Call, result));
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched)
                 throw new ArgumentException("A tool result cannot be correlated to its tool call.", nameof(results));
         }
+
+        return correlated;
+    }
+
+    private static List<CorrelatedTrace> CorrelateTraces(
+        IReadOnlyList<CorrelatedResult> correlatedResults,
+        IReadOnlyList<ToolTrace> traces)
+    {
+        var correlated = new List<CorrelatedTrace>(traces.Count);
+        var resultCursor = 0;
+
         foreach (var trace in traces)
         {
-            if (!calls.TryGetValue(trace.CallId, out var call) || !results.TryGetValue(trace.CallId, out var result) ||
-                !string.Equals(call.Name, trace.ToolName, StringComparison.Ordinal) ||
-                !string.Equals(result.Name, trace.ToolName, StringComparison.Ordinal))
+            var matched = false;
+            while (resultCursor < correlatedResults.Count)
+            {
+                var candidate = correlatedResults[resultCursor++];
+                if (string.Equals(candidate.Call.Id, trace.CallId, StringComparison.Ordinal) &&
+                    string.Equals(candidate.Call.Name, trace.ToolName, StringComparison.Ordinal) &&
+                    candidate.Result.Outcome == trace.Outcome)
+                {
+                    correlated.Add(new CorrelatedTrace(candidate.Iteration, candidate.Call, candidate.Result, trace));
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched)
                 throw new ArgumentException("A tool trace cannot be correlated to a matching tool call and result.", nameof(traces));
         }
+
+        return correlated;
     }
+
+    private readonly record struct ProposedCall(int Iteration, ToolCall Call);
+    private readonly record struct CorrelatedResult(int Iteration, ToolCall Call, ToolResult Result);
+    private readonly record struct CorrelatedTrace(int Iteration, ToolCall Call, ToolResult Result, ToolTrace Trace);
 }
