@@ -85,6 +85,7 @@ internal sealed class AgentToolRunner
     {
         cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.GetTimestamp();
+        Exception? toolException = null;
 
         try
         {
@@ -121,8 +122,9 @@ internal sealed class AgentToolRunner
             {
                 throw;
             }
-            catch
+            catch (Exception exception)
             {
+                toolException = exception;
                 results[index] = new ToolResult(call.Id, call.Name, ToolOutcome.Failed, Error: "Tool execution failed.");
             }
         }
@@ -130,9 +132,27 @@ internal sealed class AgentToolRunner
         {
             if (results[index] is { } result)
             {
-                traces[index] = new ToolTrace(call.Id, call.Name, result.Outcome, Stopwatch.GetElapsedTime(started));
-                await publish(new AgentRunEvent(0, iteration, AgentRunEventKind.ToolExecutionCompleted,
-                    ToolCallId: call.Id, ToolName: call.Name, ToolOutcome: result.Outcome), cancellationToken);
+                var diagnosticError = toolException is not null
+                    ? string.IsNullOrWhiteSpace(toolException.Message)
+                        ? toolException.GetType().Name
+                        : toolException.Message
+                    : result.Error;
+                traces[index] = new ToolTrace(
+                    call.Id,
+                    call.Name,
+                    result.Outcome,
+                    Stopwatch.GetElapsedTime(started),
+                    diagnosticError,
+                    toolException);
+                await publish(new AgentRunEvent(
+                    0,
+                    iteration,
+                    AgentRunEventKind.ToolExecutionCompleted,
+                    ToolCallId: call.Id,
+                    ToolName: call.Name,
+                    ToolOutcome: result.Outcome,
+                    Error: diagnosticError,
+                    FailureExceptionType: toolException?.GetType().Name), cancellationToken);
             }
         }
     }

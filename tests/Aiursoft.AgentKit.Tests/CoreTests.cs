@@ -156,10 +156,25 @@ public sealed class CoreTests
     }
 
     [TestMethod]
-    public async Task ExceptionRedacted()
+    public async Task ExceptionRedactedInModelResultButPreservedInTraceAndEvent()
     {
-        var r = await new BoundedAgentRunner(new Model(Calls(Call("x")), new AgentModelResponse([new TextBlock("done")]))).RunAsync(new AgentRunRequest([], [new Tool("echo", fail: true)]));
+        var events = new List<AgentRunEvent>();
+        var r = await new BoundedAgentRunner(new Model(Calls(Call("x")), new AgentModelResponse([new TextBlock("done")]))).RunAsync(
+            new AgentRunRequest(
+                [],
+                [new Tool("echo", fail: true)],
+                new AgentRunOptions(Observer: (e, _) =>
+                {
+                    events.Add(e);
+                    return ValueTask.CompletedTask;
+                })));
         Assert.IsFalse(r.Results[0].Error?.Contains("secret") == true);
+        Assert.AreEqual("secret", r.Traces[0].Error);
+        Assert.IsInstanceOfType<InvalidOperationException>(r.Traces[0].Exception);
+        var completedEvent = events.Single(e => e.Kind == AgentRunEventKind.ToolExecutionCompleted);
+        Assert.AreEqual(ToolOutcome.Failed, completedEvent.ToolOutcome);
+        Assert.AreEqual("secret", completedEvent.Error);
+        Assert.AreEqual(nameof(InvalidOperationException), completedEvent.FailureExceptionType);
     }
 
     [TestMethod]
@@ -167,19 +182,33 @@ public sealed class CoreTests
     {
         Exception? observedException = null;
         var observedIteration = 0;
+        var events = new List<AgentRunEvent>();
         var r = await new BoundedAgentRunner(new ThrowingModel()).RunAsync(new AgentRunRequest(
             [],
             [],
-            new AgentRunOptions(OnModelException: (ex, iter) =>
-            {
-                observedException = ex;
-                observedIteration = iter;
-            })));
+            new AgentRunOptions(
+                Observer: (e, _) =>
+                {
+                    events.Add(e);
+                    return ValueTask.CompletedTask;
+                },
+                OnModelException: (ex, iter) =>
+                {
+                    observedException = ex;
+                    observedIteration = iter;
+                })));
         Assert.AreEqual(AgentRunOutcome.ModelFailure, r.Outcome);
-        Assert.AreEqual(ModelFailureKind.ClientException, r.FailureKind);
-        Assert.AreEqual(nameof(InvalidOperationException), r.FailureExceptionType);
-        Assert.IsNotNull(observedException);
+        Assert.IsNotNull(r.Failure);
+        Assert.AreEqual(ModelFailureKind.ClientException, r.Failure.ModelFailureKind);
+        Assert.AreEqual(nameof(InvalidOperationException), r.Failure.ExceptionType);
+        Assert.AreEqual("secret", r.Failure.Message);
+        Assert.AreSame(observedException, r.Failure.Exception);
         Assert.AreEqual(1, observedIteration);
+        var completed = events.Single(e => e.Kind == AgentRunEventKind.RunCompleted);
+        Assert.AreEqual(AgentRunOutcome.ModelFailure, completed.RunOutcome);
+        Assert.AreEqual(ModelFailureKind.ClientException, completed.FailureKind);
+        Assert.AreEqual(nameof(InvalidOperationException), completed.FailureExceptionType);
+        Assert.AreEqual("secret", completed.Error);
     }
 
     [TestMethod]
@@ -190,8 +219,10 @@ public sealed class CoreTests
             [],
             new AgentRunOptions(OnModelException: (_, _) => throw new InvalidOperationException("hook boom"))));
         Assert.AreEqual(AgentRunOutcome.ModelFailure, r.Outcome);
-        Assert.AreEqual(ModelFailureKind.ClientException, r.FailureKind);
-        Assert.AreEqual(nameof(InvalidOperationException), r.FailureExceptionType);
+        Assert.IsNotNull(r.Failure);
+        Assert.AreEqual(ModelFailureKind.ClientException, r.Failure.ModelFailureKind);
+        Assert.AreEqual(nameof(InvalidOperationException), r.Failure.ExceptionType);
+        Assert.AreEqual("secret", r.Failure.Message);
     }
 
     [TestMethod]
@@ -219,8 +250,38 @@ public sealed class CoreTests
     [TestMethod]
     public async Task DuplicateNames()
     {
-        var result = await new BoundedAgentRunner(new Model()).RunAsync(new AgentRunRequest([], [new Tool("x"), new Tool("x")]));
+        var events = new List<AgentRunEvent>();
+        var result = await new BoundedAgentRunner(new Model()).RunAsync(new AgentRunRequest(
+            [],
+            [new Tool("x"), new Tool("x")],
+            new AgentRunOptions(Observer: (e, _) =>
+            {
+                events.Add(e);
+                return ValueTask.CompletedTask;
+            })));
         Assert.AreEqual(AgentRunOutcome.InvalidConfiguration, result.Outcome);
+        Assert.IsNotNull(result.Failure);
+        Assert.AreEqual(nameof(ArgumentException), result.Failure.ExceptionType);
+        Assert.IsInstanceOfType<ArgumentException>(result.Failure.Exception);
+        StringAssert.Contains(result.Failure.Message, "unique");
+        var completed = events.Single(e => e.Kind == AgentRunEventKind.RunCompleted);
+        Assert.AreEqual(AgentRunOutcome.InvalidConfiguration, completed.RunOutcome);
+        Assert.AreEqual(nameof(ArgumentException), completed.FailureExceptionType);
+        StringAssert.Contains(completed.Error, "unique");
+    }
+
+    [TestMethod]
+    public async Task InvalidOptionsPropagatesFailureDetails()
+    {
+        var result = await new BoundedAgentRunner(new Model()).RunAsync(new AgentRunRequest(
+            [],
+            [],
+            new AgentRunOptions(MaxConcurrency: 0)));
+        Assert.AreEqual(AgentRunOutcome.InvalidConfiguration, result.Outcome);
+        Assert.IsNotNull(result.Failure);
+        Assert.AreEqual(nameof(ArgumentOutOfRangeException), result.Failure.ExceptionType);
+        Assert.IsInstanceOfType<ArgumentOutOfRangeException>(result.Failure.Exception);
+        StringAssert.Contains(result.Failure.Message, "MaxConcurrency");
     }
 
     [TestMethod]
@@ -322,8 +383,21 @@ public sealed class CoreTests
         var response = new AgentModelResponse([new ToolCallBlock(Call("x"))]);
         var result = await new BoundedAgentRunner(new Model(response)).RunAsync(new AgentRunRequest([], []));
         Assert.AreEqual(AgentRunOutcome.ModelFailure, result.Outcome);
-        Assert.AreEqual(ModelFailureKind.InconsistentResponse, result.FailureKind);
-        Assert.IsNull(result.FailureExceptionType);
+        Assert.IsNotNull(result.Failure);
+        Assert.AreEqual(ModelFailureKind.InconsistentResponse, result.Failure.ModelFailureKind);
+        Assert.IsNull(result.Failure.ExceptionType);
+        StringAssert.Contains(result.Failure.Message, "Stop");
+    }
+
+    [TestMethod]
+    public async Task ToolCallsFinishReasonWithoutCallsIsModelFailure()
+    {
+        var response = new AgentModelResponse([new TextBlock("missing calls")], AgentFinishReason.ToolCalls);
+        var result = await new BoundedAgentRunner(new Model(response)).RunAsync(new AgentRunRequest([], []));
+        Assert.AreEqual(AgentRunOutcome.ModelFailure, result.Outcome);
+        Assert.IsNotNull(result.Failure);
+        Assert.AreEqual(ModelFailureKind.InconsistentResponse, result.Failure.ModelFailureKind);
+        StringAssert.Contains(result.Failure.Message, "ToolCalls");
     }
 
     [TestMethod]
@@ -332,20 +406,35 @@ public sealed class CoreTests
         var response = Calls(Call("dup"), Call("dup"));
         var result = await new BoundedAgentRunner(new Model(response)).RunAsync(new AgentRunRequest([], [new Tool("echo")]));
         Assert.AreEqual(AgentRunOutcome.ModelFailure, result.Outcome);
-        Assert.AreEqual(ModelFailureKind.InconsistentResponse, result.FailureKind);
-        Assert.IsNull(result.FailureExceptionType);
+        Assert.IsNotNull(result.Failure);
+        Assert.AreEqual(ModelFailureKind.InconsistentResponse, result.Failure.ModelFailureKind);
+        Assert.IsNull(result.Failure.ExceptionType);
+        StringAssert.Contains(result.Failure.Message, "dup");
     }
 
     [TestMethod]
-    public async Task ApproverExceptionRecordsFailureExceptionTypeWithoutLeakingMessage()
+    public async Task ApproverExceptionPropagatesFullFailureDetails()
     {
+        var events = new List<AgentRunEvent>();
         var result = await new BoundedAgentRunner(new Model(Calls(Call("a")))).RunAsync(new AgentRunRequest(
             [],
             [new Tool("echo")],
-            new AgentRunOptions(Approver: (_, _) => throw new UnauthorizedAccessException("secret token"))));
+            new AgentRunOptions(
+                Approver: (_, _) => throw new UnauthorizedAccessException("missing policy scope"),
+                Observer: (e, _) =>
+                {
+                    events.Add(e);
+                    return ValueTask.CompletedTask;
+                })));
         Assert.AreEqual(AgentRunOutcome.ApprovalFailure, result.Outcome);
-        Assert.IsNull(result.FailureKind);
-        Assert.AreEqual(nameof(UnauthorizedAccessException), result.FailureExceptionType);
+        Assert.IsNotNull(result.Failure);
+        Assert.IsNull(result.Failure.ModelFailureKind);
+        Assert.AreEqual(nameof(UnauthorizedAccessException), result.Failure.ExceptionType);
+        Assert.AreEqual("missing policy scope", result.Failure.Message);
+        Assert.IsInstanceOfType<UnauthorizedAccessException>(result.Failure.Exception);
+        var completed = events.Single(e => e.Kind == AgentRunEventKind.RunCompleted);
+        Assert.AreEqual(AgentRunOutcome.ApprovalFailure, completed.RunOutcome);
+        Assert.AreEqual("missing policy scope", completed.Error);
     }
 
     [TestMethod]

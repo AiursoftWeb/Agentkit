@@ -62,8 +62,7 @@ public enum AgentRunEventKind
 }
 
 /// <summary>
-/// A bounded, provider-neutral progress event. It never contains system or user messages,
-/// raw tool results, provider bodies, or exception details.
+/// A provider-neutral progress event for host observability and diagnostics.
 /// </summary>
 public sealed record AgentRunEvent(
     long Sequence,
@@ -75,7 +74,10 @@ public sealed record AgentRunEvent(
     ToolOutcome? ToolOutcome = null,
     AgentRunOutcome? RunOutcome = null,
     bool? HasToolCalls = null,
-    string? ToolCallId = null)
+    string? ToolCallId = null,
+    string? Error = null,
+    ModelFailureKind? FailureKind = null,
+    string? FailureExceptionType = null)
 {
     public AgentRunEvent DeepCopy() => this with
     {
@@ -180,7 +182,20 @@ public sealed record AgentRunOptions(
 }
 
 public sealed record AgentRunRequest(IEnumerable<TranscriptMessage> InitialMessages, IEnumerable<IAgentTool> Tools, AgentRunOptions? Options = null);
-public sealed record ToolTrace(string CallId, string ToolName, ToolOutcome Outcome, TimeSpan Duration);
+
+public sealed record AgentRunFailure(
+    string Message,
+    string? ExceptionType = null,
+    Exception? Exception = null,
+    ModelFailureKind? ModelFailureKind = null);
+
+public sealed record ToolTrace(
+    string CallId,
+    string ToolName,
+    ToolOutcome Outcome,
+    TimeSpan Duration,
+    string? Error = null,
+    Exception? Exception = null);
 
 public sealed record ToolResolutionSlot(ToolCall Call, ToolResult? Result, ToolTrace? Trace)
 {
@@ -219,8 +234,7 @@ public sealed record AgentRunResult(
     IReadOnlyList<TranscriptMessage> Transcript,
     int Iterations,
     AgentRunCheckpoint? Checkpoint = null,
-    ModelFailureKind? FailureKind = null,
-    string? FailureExceptionType = null);
+    AgentRunFailure? Failure = null);
 
 public interface IAgentRunner
 {

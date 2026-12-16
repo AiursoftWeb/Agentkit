@@ -41,9 +41,12 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
         {
             return await state.CompleteAsync(AgentRunOutcome.Cancelled, cancellationToken);
         }
-        catch (ArgumentException)
+        catch (ArgumentException exception)
         {
-            return await state.CompleteAsync(AgentRunOutcome.InvalidConfiguration, cancellationToken);
+            return await state.CompleteAsync(
+                AgentRunOutcome.InvalidConfiguration,
+                cancellationToken,
+                failure: BuildFailure(exception));
         }
     }
 
@@ -174,9 +177,13 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
         {
             return await state.CompleteAsync(AgentRunOutcome.Cancelled, cancellationToken, currentBatch: activeBatch);
         }
-        catch (ArgumentException)
+        catch (ArgumentException exception)
         {
-            return await state.CompleteAsync(AgentRunOutcome.InvalidConfiguration, cancellationToken, currentBatch: activeBatch);
+            return await state.CompleteAsync(
+                AgentRunOutcome.InvalidConfiguration,
+                cancellationToken,
+                currentBatch: activeBatch,
+                failure: BuildFailure(exception));
         }
     }
 
@@ -212,24 +219,20 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
                 return await state.CompleteAsync(
                     AgentRunOutcome.ModelFailure,
                     cancellationToken,
-                    failureKind: ModelFailureKind.ClientException,
-                    failureExceptionType: exception.GetType().Name);
+                    failure: BuildFailure(exception, ModelFailureKind.ClientException));
             }
 
             state.FinalText = response.Text;
             var calls = response.ToolCalls;
             var hasCalls = calls.Count > 0;
             var hasToolBlocks = response.Content.OfType<ToolCallBlock>().Any();
-            var hasDuplicateCallIds = calls.Select(call => call.Id).Distinct(StringComparer.Ordinal).Count() != calls.Count;
-
-            if (response.FinishReason == AgentFinishReason.Stop && hasToolBlocks ||
-                response.FinishReason == AgentFinishReason.ToolCalls && !hasCalls ||
-                hasDuplicateCallIds)
+            var inconsistencyReason = GetInconsistencyReason(response.FinishReason, calls, hasToolBlocks);
+            if (inconsistencyReason is not null)
             {
                 return await state.CompleteAsync(
                     AgentRunOutcome.ModelFailure,
                     cancellationToken,
-                    failureKind: ModelFailureKind.InconsistentResponse);
+                    failure: new AgentRunFailure(inconsistencyReason, ModelFailureKind: ModelFailureKind.InconsistentResponse));
             }
 
             state.Transcript.Add(TranscriptMessage.Assistant(response.Content));
@@ -270,7 +273,7 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
                 return await state.CompleteAsync(
                     AgentRunOutcome.ApprovalFailure,
                     cancellationToken,
-                    failureExceptionType: exception.GetType().Name);
+                    failure: BuildFailure(exception));
             }
 
             var deferredCalls = calls.Where(call => decisions[call.Id] == ApprovalDecision.Defer).ToArray();
@@ -352,6 +355,32 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
         return await state.CompleteAsync(AgentRunOutcome.MaxIterations, cancellationToken);
     }
 
+    private static AgentRunFailure BuildFailure(Exception exception, ModelFailureKind? modelFailureKind = null) =>
+        new(
+            string.IsNullOrWhiteSpace(exception.Message) ? exception.GetType().Name : exception.Message,
+            exception.GetType().Name,
+            exception,
+            modelFailureKind);
+
+    private static string? GetInconsistencyReason(
+        AgentFinishReason finishReason,
+        IReadOnlyList<ToolCall> calls,
+        bool hasToolBlocks)
+    {
+        if (finishReason == AgentFinishReason.Stop && hasToolBlocks)
+            return "Model finished with Stop but returned tool call blocks.";
+        if (finishReason == AgentFinishReason.ToolCalls && calls.Count == 0)
+            return "Model finished with ToolCalls but returned no tool calls.";
+
+        var duplicateCallId = calls
+            .GroupBy(call => call.Id, StringComparer.Ordinal)
+            .FirstOrDefault(group => group.Count() > 1)?.Key;
+        if (duplicateCallId is not null)
+            return $"Model returned duplicate tool call id '{duplicateCallId}'.";
+
+        return null;
+    }
+
     private static void NotifyModelException(Action<Exception, int>? onModelException, Exception exception, int iteration)
     {
         if (onModelException is null) return;
@@ -427,8 +456,7 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
             IReadOnlyList<ToolCall>? pending = null,
             AgentRunCheckpoint? checkpoint = null,
             IReadOnlyList<ToolResolutionSlot>? currentBatch = null,
-            ModelFailureKind? failureKind = null,
-            string? failureExceptionType = null)
+            AgentRunFailure? failure = null)
         {
             var allResults = Results
                 .Concat((currentBatch ?? []).Where(slot => slot.Result is not null).Select(slot => slot.Result!))
@@ -447,8 +475,7 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
                 Transcript.Select(message => message.DeepCopy()).ToArray(),
                 Iterations,
                 checkpoint?.DeepCopy(),
-                failureKind,
-                failureExceptionType);
+                failure);
         }
 
         public async ValueTask<AgentRunResult> CompleteAsync(
@@ -456,19 +483,25 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
             CancellationToken cancellationToken,
             IReadOnlyList<ToolCall>? pending = null,
             IReadOnlyList<ToolResolutionSlot>? currentBatch = null,
-            ModelFailureKind? failureKind = null,
-            string? failureExceptionType = null)
+            AgentRunFailure? failure = null)
         {
             try
             {
-                await PublishAsync(new AgentRunEvent(0, Iterations, AgentRunEventKind.RunCompleted, RunOutcome: outcome), cancellationToken);
+                await PublishAsync(new AgentRunEvent(
+                    0,
+                    Iterations,
+                    AgentRunEventKind.RunCompleted,
+                    RunOutcome: outcome,
+                    Error: failure?.Message,
+                    FailureKind: failure?.ModelFailureKind,
+                    FailureExceptionType: failure?.ExceptionType), cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return Build(AgentRunOutcome.Cancelled, currentBatch: currentBatch);
             }
 
-            return Build(outcome, pending, currentBatch: currentBatch, failureKind: failureKind, failureExceptionType: failureExceptionType);
+            return Build(outcome, pending, currentBatch: currentBatch, failure: failure);
         }
 
         public async ValueTask<AgentRunResult> CompleteDeferredCheckpointAsync(

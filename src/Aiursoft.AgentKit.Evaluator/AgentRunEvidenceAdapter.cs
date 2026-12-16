@@ -60,13 +60,18 @@ public static class AgentRunEvidenceAdapter
 
     private static string FormatFailureError(AgentRunResult run)
     {
-        if (run.FailureKind is { } kind && !string.IsNullOrWhiteSpace(run.FailureExceptionType))
-            return $"Agent run ended with outcome '{run.Outcome}' ({kind}: {run.FailureExceptionType}).";
-        if (run.FailureKind is { } failureKind)
-            return $"Agent run ended with outcome '{run.Outcome}' ({failureKind}).";
-        if (!string.IsNullOrWhiteSpace(run.FailureExceptionType))
-            return $"Agent run ended with outcome '{run.Outcome}' ({run.FailureExceptionType}).";
-        return $"Agent run ended with outcome '{run.Outcome}'.";
+        if (run.Failure is not { } failure)
+            return $"Agent run ended with outcome '{run.Outcome}'.";
+
+        var detail = failure.ModelFailureKind is { } kind && !string.IsNullOrWhiteSpace(failure.ExceptionType)
+            ? $"{kind}, {failure.ExceptionType}: {failure.Message}"
+            : failure.ModelFailureKind is { } failureKind
+                ? $"{failureKind}: {failure.Message}"
+                : !string.IsNullOrWhiteSpace(failure.ExceptionType)
+                    ? $"{failure.ExceptionType}: {failure.Message}"
+                    : failure.Message;
+
+        return $"Agent run ended with outcome '{run.Outcome}' ({detail}).";
     }
 
     public static EvaluationEvidence ToEvidence(

@@ -80,7 +80,7 @@ public sealed class EvaluatorTests
         StringAssert.Contains(evidence.Error, "ModelFailure");
         StringAssert.Contains(evidence.Error, "ClientException");
         StringAssert.Contains(evidence.Error, nameof(InvalidOperationException));
-        Assert.IsFalse(evidence.Error.Contains("secret", StringComparison.OrdinalIgnoreCase));
+        StringAssert.Contains(evidence.Error, "400 Bad Request: max_tokens exceeded");
     }
 
     [TestMethod]
@@ -147,7 +147,7 @@ public sealed class EvaluatorTests
     private sealed class FailingModel : IAgentModelClient
     {
         public ValueTask<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken cancellationToken) =>
-            throw new InvalidOperationException("secret payload");
+            throw new InvalidOperationException("400 Bad Request: max_tokens exceeded");
     }
 
     [TestMethod]
