@@ -2,6 +2,6 @@
 
 Runtime package for AgentKit applications.
 
-It depends on `Aiursoft.AgentKit` contracts and provides compatibility entry points for the bounded batch runner and ordered approval/checkpoint runner. Use the ordered runner for hosts that require a complete tool-result batch before model continuation, such as Kanban's per-operation approval workflow.
+It depends on `Aiursoft.AgentKit` contracts and provides the unified `BoundedAgentRunner` (`IResumableAgentRunner`, created via `AgentRunnerFactory.CreateBounded`). Configure `ApprovalBatchMode.Atomic` for atomic tool batches or `ApprovalBatchMode.Checkpointed` for hosts that pause individual tool calls into an immutable `AgentRunCheckpoint` and resume via `ResolveAsync`, combined orthogonally with `MaxConcurrency`, `Approver`, `Observer`, and `OnModelException`.
 
 Model providers, MCP integration, authorization, queues, persistence, approval UI, and application-specific policy remain separate adapters.

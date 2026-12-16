@@ -18,6 +18,21 @@ public enum ApprovalDecision
     Reject
 }
 
+public enum ApprovalBatchMode
+{
+    /// <summary>
+    /// If any tool call in a model batch is deferred, no tools in that batch execute and
+    /// the run pauses with the deferred calls in <see cref="AgentRunResult.PendingCalls"/>.
+    /// </summary>
+    Atomic,
+
+    /// <summary>
+    /// Non-deferred tool calls in a model batch execute and their results are captured in
+    /// an immutable <see cref="AgentRunCheckpoint"/> while deferred calls await resolution.
+    /// </summary>
+    Checkpointed
+}
+
 public enum AgentRunOutcome
 {
     Completed,
@@ -29,6 +44,12 @@ public enum AgentRunOutcome
     InvalidConfiguration,
     Length,
     Refused
+}
+
+public enum ModelFailureKind
+{
+    ClientException,
+    InconsistentResponse
 }
 
 public enum AgentRunEventKind
@@ -150,7 +171,9 @@ public sealed record AgentRunOptions(
     int MaxConcurrency = 4,
     int MaxIterations = 8,
     Func<ToolCall, CancellationToken, ValueTask<ApprovalDecision>>? Approver = null,
-    Func<AgentRunEvent, CancellationToken, ValueTask>? Observer = null)
+    Func<AgentRunEvent, CancellationToken, ValueTask>? Observer = null,
+    ApprovalBatchMode ApprovalMode = ApprovalBatchMode.Atomic,
+    Action<Exception, int>? OnModelException = null)
 {
     public int Concurrency => MaxConcurrency > 0 ? MaxConcurrency : throw new ArgumentOutOfRangeException(nameof(MaxConcurrency));
     public int Iterations => MaxIterations > 0 ? MaxIterations : throw new ArgumentOutOfRangeException(nameof(MaxIterations));
@@ -158,9 +181,76 @@ public sealed record AgentRunOptions(
 
 public sealed record AgentRunRequest(IEnumerable<TranscriptMessage> InitialMessages, IEnumerable<IAgentTool> Tools, AgentRunOptions? Options = null);
 public sealed record ToolTrace(string CallId, string ToolName, ToolOutcome Outcome, TimeSpan Duration);
-public sealed record AgentRunResult(AgentRunOutcome Outcome, string FinalText, IReadOnlyList<ToolCall> PendingCalls, IReadOnlyList<ToolResult> Results, IReadOnlyList<ToolTrace> Traces, IReadOnlyList<TranscriptMessage> Transcript, int Iterations);
+
+public sealed record ToolResolutionSlot(ToolCall Call, ToolResult? Result, ToolTrace? Trace)
+{
+    public ToolResolutionSlot DeepCopy() => new(Call.DeepCopy(), Result?.DeepCopy(), Trace);
+}
+
+/// <summary>
+/// Frozen incomplete tool turn. It must not be sent to a model until every slot in
+/// <see cref="CurrentBatch"/> has been resolved via <see cref="IResumableAgentRunner"/>.
+/// </summary>
+public sealed record AgentRunCheckpoint(
+    IReadOnlyList<TranscriptMessage> Transcript,
+    IReadOnlyList<ToolResolutionSlot> CurrentBatch,
+    IReadOnlyList<ToolResult> PriorResults,
+    IReadOnlyList<ToolTrace> PriorTraces,
+    int Iterations,
+    int MaxIterations,
+    long LastEventSequence)
+{
+    public AgentRunCheckpoint DeepCopy() => new(
+        Transcript.Select(message => message.DeepCopy()).ToArray(),
+        CurrentBatch.Select(slot => slot.DeepCopy()).ToArray(),
+        PriorResults.Select(result => result.DeepCopy()).ToArray(),
+        PriorTraces.ToArray(),
+        Iterations,
+        MaxIterations,
+        LastEventSequence);
+}
+
+public sealed record AgentRunResult(
+    AgentRunOutcome Outcome,
+    string FinalText,
+    IReadOnlyList<ToolCall> PendingCalls,
+    IReadOnlyList<ToolResult> Results,
+    IReadOnlyList<ToolTrace> Traces,
+    IReadOnlyList<TranscriptMessage> Transcript,
+    int Iterations,
+    AgentRunCheckpoint? Checkpoint = null,
+    ModelFailureKind? FailureKind = null,
+    string? FailureExceptionType = null);
 
 public interface IAgentRunner
 {
     ValueTask<AgentRunResult> RunAsync(AgentRunRequest request, CancellationToken cancellationToken = default);
+}
+
+public interface IResumableAgentRunner : IAgentRunner
+{
+    /// <summary>
+    /// Resolves one or more previously deferred tool calls in <paramref name="checkpoint"/>.
+    /// Resuming from a checkpoint always continues in <see cref="ApprovalBatchMode.Checkpointed"/>
+    /// and preserves <see cref="AgentRunCheckpoint.MaxIterations"/>.
+    /// </summary>
+    ValueTask<AgentRunResult> ResolveAsync(
+        AgentRunCheckpoint checkpoint,
+        IEnumerable<IAgentTool> tools,
+        IReadOnlyDictionary<string, ApprovalDecision> decisions,
+        AgentRunOptions? options = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Resolves a single previously deferred tool call in <paramref name="checkpoint"/>.
+    /// Resuming from a checkpoint always continues in <see cref="ApprovalBatchMode.Checkpointed"/>
+    /// and preserves <see cref="AgentRunCheckpoint.MaxIterations"/>.
+    /// </summary>
+    ValueTask<AgentRunResult> ResolveAsync(
+        AgentRunCheckpoint checkpoint,
+        IEnumerable<IAgentTool> tools,
+        string callId,
+        ApprovalDecision decision,
+        AgentRunOptions? options = null,
+        CancellationToken cancellationToken = default);
 }

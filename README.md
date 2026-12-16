@@ -50,11 +50,11 @@ dotnet add package Aiursoft.AgentKit
 <a name="packages-and-boundaries"></a>
 
 - **`Aiursoft.AgentKit`** — provider-neutral contracts, messages, cloning, and transcript validation. Its JSON contracts use `Newtonsoft.Json`.
-- **`Aiursoft.AgentKit.AgentRunner`** — the only runtime implementation: `BoundedAgentRunner` for atomic tool batches and `OrderedAgentRunner` for checkpointed per-call approval flows.
+- **`Aiursoft.AgentKit.AgentRunner`** — the only runtime implementation: unified `BoundedAgentRunner` (`IResumableAgentRunner` via `AgentRunnerFactory.CreateBounded`) supporting orthogonal `ApprovalBatchMode.Atomic` and `ApprovalBatchMode.Checkpointed` flows with configurable concurrency and event observation.
 - **`Aiursoft.AgentKit.Mcp`** — optional official .NET MCP SDK discovery and in-process invocation bridge. It preserves MCP-generated schemas and does not create a network MCP endpoint.
 - **`Aiursoft.AgentKit.Evaluator`** — deterministic domain-neutral JSON matching, evidence assertions, and configurable scoring.
 
-Applications retain provider HTTP clients, authorization, trusted actor injection, queues, conversation persistence, approval presentation, audits, controllers, scenario fixtures, and UI. In particular, a Kanban migration must use `OrderedAgentRunner`; bounded atomic deferral is not a replacement for Kanban mixed read/write tool turns.
+Applications retain provider HTTP clients, authorization, trusted actor injection, queues, conversation persistence, approval presentation, audits, controllers, scenario fixtures, and UI. Hosts with mixed read/write tool turns that pause individual calls for approval (such as Kanban) should configure `ApprovalBatchMode.Checkpointed` (and `MaxConcurrency: 1` when strict sequential ordering is required).
 
 Package-specific documentation: [core contracts](src/Aiursoft.AgentKit/README.md), [agent runners](src/Aiursoft.AgentKit.AgentRunner/README.md), [MCP integration](src/Aiursoft.AgentKit.Mcp/README.md), and [evaluation](src/Aiursoft.AgentKit.Evaluator/README.md).
 

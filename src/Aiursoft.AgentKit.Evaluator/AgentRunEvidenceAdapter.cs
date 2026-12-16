@@ -55,7 +55,18 @@ public static class AgentRunEvidenceAdapter
             run.Iterations,
             elapsed,
             valid,
-            valid ? null : $"Agent run ended with outcome '{run.Outcome}'.");
+            valid ? null : FormatFailureError(run));
+    }
+
+    private static string FormatFailureError(AgentRunResult run)
+    {
+        if (run.FailureKind is { } kind && !string.IsNullOrWhiteSpace(run.FailureExceptionType))
+            return $"Agent run ended with outcome '{run.Outcome}' ({kind}: {run.FailureExceptionType}).";
+        if (run.FailureKind is { } failureKind)
+            return $"Agent run ended with outcome '{run.Outcome}' ({failureKind}).";
+        if (!string.IsNullOrWhiteSpace(run.FailureExceptionType))
+            return $"Agent run ended with outcome '{run.Outcome}' ({run.FailureExceptionType}).";
+        return $"Agent run ended with outcome '{run.Outcome}'.";
     }
 
     public static EvaluationEvidence ToEvidence(

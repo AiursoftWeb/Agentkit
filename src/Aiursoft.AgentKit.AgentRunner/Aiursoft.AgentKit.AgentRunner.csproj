@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Library</OutputType>
-    <Version>10.0.1</Version>
+    <Version>10.1.0</Version>
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>Aiursoft.AgentKit.AgentRunner</AssemblyName>
     <RootNamespace>Aiursoft.AgentKit.AgentRunner</RootNamespace>
@@ -13,7 +13,7 @@
     <Company>Aiursoft</Company>
     <Product>AgentKit.AgentRunner</Product>
     <Authors>Aiursoft</Authors>
-    <Description>Provider-neutral AgentKit runtime entry points and ordered approval execution.</Description>
+    <Description>Provider-neutral AgentKit runtime with atomic and checkpointed approval execution.</Description>
     <PackageId>Aiursoft.AgentKit.AgentRunner</PackageId>
     <PackageTags>agents;runner;tools;orchestration</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

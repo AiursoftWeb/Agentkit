@@ -7,7 +7,7 @@ public sealed record TranscriptMessage(TranscriptRole Role, IReadOnlyList<AgentC
     public static TranscriptMessage System(string text) => new(TranscriptRole.System, [new TextBlock(text)]);
     public static TranscriptMessage User(string text) => new(TranscriptRole.User, [new TextBlock(text)]);
     public static TranscriptMessage Assistant(IEnumerable<AgentContentBlock> content) => new(TranscriptRole.Assistant, CopyContent(content));
-    public static TranscriptMessage Tool(IEnumerable<ToolResult> results, bool isMeta = false) => new(TranscriptRole.Tool, results.Select(x => (AgentContentBlock)new ToolResultBlock(x.DeepCopy())).ToArray(), isMeta);
+    public static TranscriptMessage Tool(IEnumerable<ToolResult> results, bool isMeta = true) => new(TranscriptRole.Tool, results.Select(x => (AgentContentBlock)new ToolResultBlock(x.DeepCopy())).ToArray(), isMeta);
     public IReadOnlyList<ToolCall> ToolCalls => Content.OfType<ToolCallBlock>().Select(x => x.Call.DeepCopy()).ToArray();
     public IReadOnlyList<ToolResult> ToolResults => Content.OfType<ToolResultBlock>().Select(x => x.Result.DeepCopy()).ToArray();
     public TranscriptMessage DeepCopy() => new(Role, CopyContent(Content), IsMeta);
