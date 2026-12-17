@@ -14,7 +14,7 @@ public sealed class EvaluatorTests
         var model = new ScriptedModel(
             new AgentModelResponse([new ToolCallBlock(call)], AgentFinishReason.ToolCalls),
             new AgentModelResponse([new TextBlock("Answer")]));
-        var run = await new BoundedAgentRunner(model).RunAsync(new AgentRunRequest([], [new EchoTool("search")]));
+        var run = await AgentRunnerFactory.CreateBounded(model).RunAsync(new AgentRunRequest([], [new EchoTool("search")]));
         var state = JToken.Parse("{\"documents\":[\"docs\"]}");
 
         var evidence = AgentRunEvidenceAdapter.ToStepEvidence(
@@ -28,10 +28,187 @@ public sealed class EvaluatorTests
         Assert.AreEqual("docs", trace.Parameters["query"]?.ToObject<string>());
         Assert.AreEqual("search-1", trace.CallId);
         Assert.AreEqual(ToolOutcome.Succeeded, trace.Outcome);
-        Assert.AreEqual(2, trace.Iteration);
+        Assert.AreEqual(1, trace.Iteration);
+        Assert.AreEqual(2, evidence.IterationCount);
         Assert.IsTrue(trace.Elapsed >= TimeSpan.Zero);
         Assert.AreEqual(TimeSpan.FromMilliseconds(10), evidence.Elapsed);
         Assert.AreEqual("Answer", evidence.Response);
+    }
+
+    [TestMethod]
+    public async Task AgentRunEvidenceCorrelatesReusedCallIdsAcrossTurnsWithActualIterations()
+    {
+        var firstCall = new ToolCall("call-1", "search", JToken.FromObject(new { step = 1 }));
+        var secondCall = new ToolCall("call-1", "search", JToken.FromObject(new { step = 2 }));
+        var model = new ScriptedModel(
+            new AgentModelResponse([new ToolCallBlock(firstCall)], AgentFinishReason.ToolCalls),
+            new AgentModelResponse([new ToolCallBlock(secondCall)], AgentFinishReason.ToolCalls),
+            new AgentModelResponse([new TextBlock("Done")]));
+        var run = await AgentRunnerFactory.CreateBounded(model).RunAsync(new AgentRunRequest([], [new EchoTool("search")]));
+
+        var evidence = AgentRunEvidenceAdapter.ToStepEvidence(
+            new EvaluationStepIdentity(0, "subject", "context"),
+            run,
+            JToken.Parse("{}"),
+            TimeSpan.FromMilliseconds(12));
+
+        Assert.IsTrue(evidence.Valid);
+        Assert.AreEqual(3, evidence.IterationCount);
+        Assert.AreEqual(2, evidence.Tools.Count);
+        Assert.AreEqual(1, evidence.Tools[0].Iteration);
+        Assert.AreEqual(1, evidence.Tools[0].Parameters["step"]?.ToObject<int>());
+        Assert.AreEqual(2, evidence.Tools[1].Iteration);
+        Assert.AreEqual(2, evidence.Tools[1].Parameters["step"]?.ToObject<int>());
+    }
+
+    [TestMethod]
+    public async Task AgentRunEvidenceRespectsTranscriptStartIndexForMultiTurnConversations()
+    {
+        var priorCall = new ToolCall("call-1", "search", JToken.FromObject(new { turn = "prior" }));
+        var priorResult = new ToolResult("call-1", "search", ToolOutcome.Succeeded, JToken.FromObject(new { turn = "prior" }));
+        var initialMessages = new[]
+        {
+            TranscriptMessage.User("First question"),
+            TranscriptMessage.Assistant([new ToolCallBlock(priorCall)]),
+            TranscriptMessage.Tool([priorResult]),
+            TranscriptMessage.Assistant([new TextBlock("First answer")]),
+            TranscriptMessage.User("Second question")
+        };
+
+        var currentCall = new ToolCall("call-1", "search", JToken.FromObject(new { turn = "current" }));
+        var model = new ScriptedModel(
+            new AgentModelResponse([new ToolCallBlock(currentCall)], AgentFinishReason.ToolCalls),
+            new AgentModelResponse([new TextBlock("Second answer")]));
+        var run = await AgentRunnerFactory.CreateBounded(model).RunAsync(new AgentRunRequest(initialMessages, [new EchoTool("search")]));
+
+        var evidence = AgentRunEvidenceAdapter.ToStepEvidence(
+            new EvaluationStepIdentity(1, "subject", "context"),
+            run,
+            JToken.Parse("{}"),
+            TimeSpan.FromMilliseconds(8),
+            new AgentRunEvidenceOptions(TranscriptStartIndex: initialMessages.Length));
+
+        Assert.IsTrue(evidence.Valid);
+        var trace = evidence.Tools.Single();
+        Assert.AreEqual(1, trace.Iteration);
+        Assert.AreEqual("current", trace.Parameters["turn"]?.ToObject<string>());
+    }
+
+    [TestMethod]
+    public async Task AgentRunEvidenceCanExcludeRejectedToolTraces()
+    {
+        var readCall = new ToolCall("read-1", "read", JToken.FromObject(new { id = 1 }));
+        var writeCall = new ToolCall("write-1", "write", JToken.FromObject(new { id = 2 }));
+        var model = new ScriptedModel(
+            new AgentModelResponse([new ToolCallBlock(readCall), new ToolCallBlock(writeCall)], AgentFinishReason.ToolCalls),
+            new AgentModelResponse([new TextBlock("Kept read only")]));
+        var tools = new IAgentTool[] { new EchoTool("read"), new EchoTool("write", requiresApproval: true) };
+        var runner = AgentRunnerFactory.CreateBounded(model);
+
+        var paused = await runner.RunAsync(new AgentRunRequest(
+            [],
+            tools,
+            new AgentRunOptions(ApprovalMode: ApprovalBatchMode.Checkpointed)));
+        var resumed = await runner.ResolveAsync(paused.Checkpoint!, tools, "write-1", ApprovalDecision.Reject);
+
+        var defaultEvidence = AgentRunEvidenceAdapter.ToStepEvidence(
+            new EvaluationStepIdentity(0),
+            resumed,
+            JToken.Parse("{}"),
+            TimeSpan.Zero);
+        CollectionAssert.AreEqual(new[] { "read-1", "write-1" }, defaultEvidence.Tools.Select(t => t.CallId).ToArray());
+
+        var executedOnlyEvidence = AgentRunEvidenceAdapter.ToStepEvidence(
+            new EvaluationStepIdentity(0),
+            resumed,
+            JToken.Parse("{}"),
+            TimeSpan.Zero,
+            new AgentRunEvidenceOptions(IncludeRejected: false));
+        Assert.AreEqual("read-1", executedOnlyEvidence.Tools.Single().CallId);
+        Assert.AreEqual(ToolOutcome.Succeeded, executedOnlyEvidence.Tools.Single().Outcome);
+    }
+
+    [TestMethod]
+    public void AgentRunEvidenceRejectsOutOfRangeStartIndexAndUncorrelatedTrace()
+    {
+        var call = new ToolCall("c1", "search", JToken.Parse("{}"));
+        var result = new ToolResult("c1", "search", ToolOutcome.Succeeded, JToken.Parse("{}"));
+        var run = new AgentRunResult(
+            AgentRunOutcome.Completed,
+            "ok",
+            [],
+            [result],
+            [new ToolTrace("c1", "search", ToolOutcome.Succeeded, TimeSpan.Zero)],
+            [TranscriptMessage.Assistant([new ToolCallBlock(call)]), TranscriptMessage.Tool([result])],
+            1);
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            AgentRunEvidenceAdapter.ToStepEvidence(
+                new EvaluationStepIdentity(0),
+                run,
+                JToken.Parse("{}"),
+                TimeSpan.Zero,
+                new AgentRunEvidenceOptions(TranscriptStartIndex: 3)));
+
+        var mismatchedRun = run with
+        {
+            Traces = [new ToolTrace("c1", "search", ToolOutcome.Failed, TimeSpan.Zero)]
+        };
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            AgentRunEvidenceAdapter.ToStepEvidence(
+                new EvaluationStepIdentity(0),
+                mismatchedRun,
+                JToken.Parse("{}"),
+                TimeSpan.Zero));
+    }
+
+    [TestMethod]
+    public async Task AgentRunEvidenceSupportsCheckpointedResumedRun()
+    {
+        var readCall = new ToolCall("read-1", "read", JToken.FromObject(new { id = 1 }));
+        var writeCall = new ToolCall("write-1", "write", JToken.FromObject(new { id = 2 }));
+        var model = new ScriptedModel(
+            new AgentModelResponse([new ToolCallBlock(readCall), new ToolCallBlock(writeCall)], AgentFinishReason.ToolCalls),
+            new AgentModelResponse([new TextBlock("Applied")]));
+        var tools = new IAgentTool[] { new EchoTool("read"), new EchoTool("write", requiresApproval: true) };
+        var runner = AgentRunnerFactory.CreateBounded(model);
+
+        var paused = await runner.RunAsync(new AgentRunRequest(
+            [],
+            tools,
+            new AgentRunOptions(ApprovalMode: ApprovalBatchMode.Checkpointed)));
+        Assert.AreEqual(AgentRunOutcome.ApprovalDeferred, paused.Outcome);
+        Assert.IsNotNull(paused.Checkpoint);
+
+        var resumed = await runner.ResolveAsync(paused.Checkpoint, tools, "write-1", ApprovalDecision.Execute);
+        var evidence = AgentRunEvidenceAdapter.ToStepEvidence(
+            new EvaluationStepIdentity(0, "subject", "context"),
+            resumed,
+            JToken.Parse("{\"applied\":true}"),
+            TimeSpan.FromMilliseconds(15));
+
+        Assert.IsTrue(evidence.Valid);
+        Assert.AreEqual("Applied", evidence.Response);
+        CollectionAssert.AreEqual(new[] { "read-1", "write-1" }, evidence.Tools.Select(t => t.CallId).ToArray());
+    }
+
+    [TestMethod]
+    public async Task AgentRunEvidenceIncludesModelFailureMetadata()
+    {
+        var run = await new BoundedAgentRunner(new FailingModel()).RunAsync(new AgentRunRequest([], []));
+
+        var evidence = AgentRunEvidenceAdapter.ToStepEvidence(
+            new EvaluationStepIdentity(0, "subject", "context"),
+            run,
+            JToken.Parse("{}"),
+            TimeSpan.FromMilliseconds(5));
+
+        Assert.IsFalse(evidence.Valid);
+        Assert.IsNotNull(evidence.Error);
+        StringAssert.Contains(evidence.Error, "ModelFailure");
+        StringAssert.Contains(evidence.Error, "ClientException");
+        StringAssert.Contains(evidence.Error, nameof(InvalidOperationException));
+        StringAssert.Contains(evidence.Error, "400 Bad Request: max_tokens exceeded");
     }
 
     [TestMethod]
@@ -81,9 +258,9 @@ public sealed class EvaluatorTests
         Assert.AreEqual(string.Empty, result.Assertions[0].Detail);
     }
 
-    private sealed class EchoTool(string name) : IAgentTool
+    private sealed class EchoTool(string name, bool requiresApproval = false) : IAgentTool
     {
-        public ToolDefinition Definition { get; } = new(name, name);
+        public ToolDefinition Definition { get; } = new(name, name, requiresApproval);
         public ValueTask<JToken> ExecuteAsync(JToken arguments, CancellationToken cancellationToken) =>
             ValueTask.FromResult(arguments.DeepClone());
     }
@@ -93,6 +270,12 @@ public sealed class EvaluatorTests
         private readonly Queue<AgentModelResponse> responses = new(responses);
         public ValueTask<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken cancellationToken) =>
             ValueTask.FromResult(responses.Dequeue());
+    }
+
+    private sealed class FailingModel : IAgentModelClient
+    {
+        public ValueTask<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("400 Bad Request: max_tokens exceeded");
     }
 
     [TestMethod]

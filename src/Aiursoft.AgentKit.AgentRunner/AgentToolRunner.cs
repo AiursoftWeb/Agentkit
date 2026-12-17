@@ -29,15 +29,29 @@ internal sealed class AgentToolRunner
         int iteration,
         CancellationToken cancellationToken)
     {
-        using var gate = new SemaphoreSlim(maxConcurrency);
+        if (calls.Count == 0)
+            return ([], []);
+
         var results = new ToolResult?[calls.Count];
         var traces = new ToolTrace?[calls.Count];
-        var tasks = calls.Select((call, index) => RunOneAsync(call, index, decisions, gate, results, traces, publish, iteration, cancellationToken)).ToArray();
+
+        if (maxConcurrency == 1 || calls.Count == 1)
+        {
+            for (var index = 0; index < calls.Count; index++)
+            {
+                await ExecuteOneAsync(calls[index], index, decisions, results, traces, publish, iteration, cancellationToken);
+            }
+
+            return (results.Select(result => result!).ToArray(), traces.Select(trace => trace!).ToArray());
+        }
+
+        using var gate = new SemaphoreSlim(maxConcurrency);
+        var tasks = calls.Select((call, index) => RunWithGateAsync(call, index, decisions, gate, results, traces, publish, iteration, cancellationToken)).ToArray();
         await Task.WhenAll(tasks);
         return (results.Select(result => result!).ToArray(), traces.Select(trace => trace!).ToArray());
     }
 
-    private async Task RunOneAsync(
+    private async Task RunWithGateAsync(
         ToolCall call,
         int index,
         IReadOnlyDictionary<string, ApprovalDecision> decisions,
@@ -49,16 +63,32 @@ internal sealed class AgentToolRunner
         CancellationToken cancellationToken)
     {
         await gate.WaitAsync(cancellationToken);
+        try
+        {
+            await ExecuteOneAsync(call, index, decisions, results, traces, publish, iteration, cancellationToken);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task ExecuteOneAsync(
+        ToolCall call,
+        int index,
+        IReadOnlyDictionary<string, ApprovalDecision> decisions,
+        ToolResult?[] results,
+        ToolTrace?[] traces,
+        Func<AgentRunEvent, CancellationToken, ValueTask> publish,
+        int iteration,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.GetTimestamp();
+        Exception? toolException = null;
 
         try
         {
-            if (!tools.TryGetValue(call.Name, out var tool))
-            {
-                results[index] = new ToolResult(call.Id, call.Name, ToolOutcome.Failed, Error: "Tool unavailable.");
-                return;
-            }
-
             var decision = decisions[call.Id];
             if (decision == ApprovalDecision.Reject)
             {
@@ -69,6 +99,12 @@ internal sealed class AgentToolRunner
             if (decision == ApprovalDecision.Defer)
             {
                 results[index] = new ToolResult(call.Id, call.Name, ToolOutcome.Deferred, Error: "Tool call deferred.");
+                return;
+            }
+
+            if (!tools.TryGetValue(call.Name, out var tool))
+            {
+                results[index] = new ToolResult(call.Id, call.Name, ToolOutcome.Failed, Error: "Tool unavailable.");
                 return;
             }
 
@@ -86,8 +122,9 @@ internal sealed class AgentToolRunner
             {
                 throw;
             }
-            catch
+            catch (Exception exception)
             {
+                toolException = exception;
                 results[index] = new ToolResult(call.Id, call.Name, ToolOutcome.Failed, Error: "Tool execution failed.");
             }
         }
@@ -95,12 +132,28 @@ internal sealed class AgentToolRunner
         {
             if (results[index] is { } result)
             {
-                traces[index] = new ToolTrace(call.Id, call.Name, result.Outcome, Stopwatch.GetElapsedTime(started));
-                await publish(new AgentRunEvent(0, iteration, AgentRunEventKind.ToolExecutionCompleted,
-                    ToolCallId: call.Id, ToolName: call.Name, ToolOutcome: result.Outcome), cancellationToken);
+                var diagnosticError = toolException is not null
+                    ? string.IsNullOrWhiteSpace(toolException.Message)
+                        ? toolException.GetType().Name
+                        : toolException.Message
+                    : result.Error;
+                traces[index] = new ToolTrace(
+                    call.Id,
+                    call.Name,
+                    result.Outcome,
+                    Stopwatch.GetElapsedTime(started),
+                    diagnosticError,
+                    toolException);
+                await publish(new AgentRunEvent(
+                    0,
+                    iteration,
+                    AgentRunEventKind.ToolExecutionCompleted,
+                    ToolCallId: call.Id,
+                    ToolName: call.Name,
+                    ToolOutcome: result.Outcome,
+                    Error: diagnosticError,
+                    FailureExceptionType: toolException?.GetType().Name), cancellationToken);
             }
-
-            gate.Release();
         }
     }
 }
