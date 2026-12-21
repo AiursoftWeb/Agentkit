@@ -4,7 +4,8 @@ namespace Aiursoft.AgentKit.AgentRunner;
 
 /// <summary>
 /// Unified bounded and resumable agent runner supporting both atomic and checkpointed
-/// approval workflows with configurable tool concurrency and full event observability.
+/// approval workflows with configurable tool concurrency, thinking options, token usage
+/// accounting, optional context compaction, and full event observability.
 /// </summary>
 public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgentRunner
 {
@@ -25,13 +26,16 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
             iterations: 0,
             maxIterations: 0,
             sequence: 0,
-            options.Observer);
+            options.Observer,
+            totalUsage: null,
+            lastInputTokens: null);
 
         try
         {
             var registry = new AgentToolRunner(tools);
             TranscriptValidator.Validate(state.Transcript);
             _ = options.Concurrency;
+            _ = options.Thinking?.ValidatedBudgetTokens;
             state.MaxIterations = options.Iterations;
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -113,7 +117,9 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
             checkpoint.Iterations,
             checkpoint.MaxIterations,
             checkpoint.LastEventSequence,
-            effectiveOptions.Observer);
+            effectiveOptions.Observer,
+            checkpoint.AccumulatedUsage,
+            checkpoint.LastInputTokens);
 
         ToolResolutionSlot[]? activeBatch = checkpoint.CurrentBatch.Select(slot => slot.DeepCopy()).ToArray();
 
@@ -121,6 +127,7 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
         {
             _ = effectiveOptions.Concurrency;
             _ = effectiveOptions.Iterations;
+            _ = effectiveOptions.Thinking?.ValidatedBudgetTokens;
             if (checkpoint.MaxIterations <= 0)
                 throw new ArgumentOutOfRangeException(nameof(checkpoint), "Checkpoint MaxIterations must be positive.");
             if (checkpoint.Iterations < 0 || checkpoint.Iterations > checkpoint.MaxIterations)
@@ -204,22 +211,68 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
             cancellationToken.ThrowIfCancellationRequested();
             state.Iterations++;
 
-            AgentModelResponse response;
-            try
+            var compactionOutcome = await TryCompactAsync(
+                state,
+                options.Compactor,
+                isRecoveryAfterLengthLimit: false,
+                cancellationToken);
+            if (compactionOutcome.Failure is not null)
             {
-                response = await model.CompleteAsync(new AgentModelRequest(state.Transcript, descriptors), cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return await state.CompleteAsync(AgentRunOutcome.Cancelled, cancellationToken);
-            }
-            catch (Exception exception)
-            {
-                NotifyModelException(options.OnModelException, exception, state.Iterations);
                 return await state.CompleteAsync(
-                    AgentRunOutcome.ModelFailure,
+                    AgentRunOutcome.InvalidConfiguration,
                     cancellationToken,
-                    failure: BuildFailure(exception, ModelFailureKind.ClientException));
+                    failure: compactionOutcome.Failure);
+            }
+
+            var lengthRetried = false;
+            AgentModelResponse response;
+            while (true)
+            {
+                try
+                {
+                    response = await model.CompleteAsync(
+                        new AgentModelRequest(state.Transcript, descriptors, options.Thinking),
+                        cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return await state.CompleteAsync(AgentRunOutcome.Cancelled, cancellationToken);
+                }
+                catch (Exception exception)
+                {
+                    NotifyModelException(options.OnModelException, exception, state.Iterations);
+                    return await state.CompleteAsync(
+                        AgentRunOutcome.ModelFailure,
+                        cancellationToken,
+                        failure: BuildFailure(exception, ModelFailureKind.ClientException));
+                }
+
+                state.RecordUsage(response.Usage);
+
+                if (response.FinishReason == AgentFinishReason.Length &&
+                    options.RetryOnLengthAfterCompaction &&
+                    options.Compactor is not null &&
+                    !lengthRetried)
+                {
+                    lengthRetried = true;
+                    var recovery = await TryCompactAsync(
+                        state,
+                        options.Compactor,
+                        isRecoveryAfterLengthLimit: true,
+                        cancellationToken);
+                    if (recovery.Failure is not null)
+                    {
+                        return await state.CompleteAsync(
+                            AgentRunOutcome.InvalidConfiguration,
+                            cancellationToken,
+                            failure: recovery.Failure);
+                    }
+
+                    if (recovery.Applied)
+                        continue;
+                }
+
+                break;
             }
 
             state.FinalText = response.Text;
@@ -236,6 +289,18 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
             }
 
             state.Transcript.Add(TranscriptMessage.Assistant(response.Content));
+
+            var thinkingText = response.Thinking;
+            if (!string.IsNullOrWhiteSpace(thinkingText))
+            {
+                await state.PublishAsync(new AgentRunEvent(
+                    0,
+                    state.Iterations,
+                    AgentRunEventKind.AssistantThinking,
+                    Text: thinkingText,
+                    HasToolCalls: hasCalls), cancellationToken);
+            }
+
             if (!string.IsNullOrWhiteSpace(response.Text))
             {
                 await state.PublishAsync(new AgentRunEvent(0, state.Iterations, AgentRunEventKind.AssistantContent,
@@ -355,6 +420,69 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
         return await state.CompleteAsync(AgentRunOutcome.MaxIterations, cancellationToken);
     }
 
+    private static async ValueTask<(bool Applied, AgentRunFailure? Failure)> TryCompactAsync(
+        RunState state,
+        IContextCompactor? compactor,
+        bool isRecoveryAfterLengthLimit,
+        CancellationToken cancellationToken)
+    {
+        if (compactor is null)
+            return (false, null);
+
+        var messagesBefore = state.Transcript.Count;
+        var snapshot = state.Transcript.Select(message => message.DeepCopy()).ToArray();
+        ContextCompactionResult? compacted;
+        try
+        {
+            compacted = await compactor.CompactAsync(
+                new ContextCompactionContext(
+                    snapshot,
+                    state.Iterations,
+                    state.MaxIterations,
+                    state.LastInputTokens,
+                    state.TotalUsage,
+                    isRecoveryAfterLengthLimit),
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            return (false, BuildFailure(exception));
+        }
+
+        if (compacted is null)
+            return (false, null);
+
+        TranscriptMessage[] nextTranscript;
+        try
+        {
+            if (compacted.Transcript is null)
+                throw new ArgumentException("Context compactor returned a null transcript.");
+            var rawMessages = compacted.Transcript.Cast<TranscriptMessage?>().ToArray();
+            if (rawMessages.Any(message => message is null))
+                throw new ArgumentException("Context compactor returned a transcript containing null messages.");
+            nextTranscript = rawMessages.Select(message => message!.DeepCopy()).ToArray();
+            TranscriptValidator.Validate(nextTranscript);
+        }
+        catch (Exception exception)
+        {
+            return (false, BuildFailure(exception));
+        }
+
+        state.ReplaceTranscript(nextTranscript);
+        await state.PublishAsync(new AgentRunEvent(
+            0,
+            state.Iterations,
+            AgentRunEventKind.ContextCompacted,
+            Text: compacted.Summary,
+            MessagesBefore: messagesBefore,
+            MessagesAfter: nextTranscript.Length), cancellationToken);
+        return (true, null);
+    }
+
     private static AgentRunFailure BuildFailure(Exception exception, ModelFailureKind? modelFailureKind = null) =>
         new(
             string.IsNullOrWhiteSpace(exception.Message) ? exception.GetType().Name : exception.Message,
@@ -422,7 +550,9 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
         int iterations,
         int maxIterations,
         long sequence,
-        Func<AgentRunEvent, CancellationToken, ValueTask>? observer)
+        Func<AgentRunEvent, CancellationToken, ValueTask>? observer,
+        AgentTokenUsage? totalUsage,
+        int? lastInputTokens)
     {
         private long currentSequence = sequence;
 
@@ -432,6 +562,21 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
         public int Iterations { get; set; } = iterations;
         public int MaxIterations { get; set; } = maxIterations;
         public string FinalText { get; set; } = string.Empty;
+        public AgentTokenUsage? TotalUsage { get; private set; } = totalUsage;
+        public int? LastInputTokens { get; private set; } = lastInputTokens;
+
+        public void ReplaceTranscript(IReadOnlyList<TranscriptMessage> nextTranscript)
+        {
+            Transcript.Clear();
+            Transcript.AddRange(nextTranscript);
+        }
+
+        public void RecordUsage(AgentTokenUsage? usage)
+        {
+            if (usage is null) return;
+            LastInputTokens = usage.InputTokens;
+            TotalUsage = TotalUsage is null ? usage : TotalUsage + usage;
+        }
 
         public async ValueTask PublishAsync(AgentRunEvent value, CancellationToken token)
         {
@@ -475,7 +620,9 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
                 Transcript.Select(message => message.DeepCopy()).ToArray(),
                 Iterations,
                 checkpoint?.DeepCopy(),
-                failure);
+                failure,
+                TotalUsage,
+                LastInputTokens);
         }
 
         public async ValueTask<AgentRunResult> CompleteAsync(
@@ -524,7 +671,9 @@ public sealed class BoundedAgentRunner(IAgentModelClient model) : IResumableAgen
                 Traces.ToArray(),
                 Iterations,
                 MaxIterations,
-                Interlocked.Read(ref currentSequence));
+                Interlocked.Read(ref currentSequence),
+                TotalUsage,
+                LastInputTokens);
 
             var pending = slots
                 .Where(slot => slot.Result is null)

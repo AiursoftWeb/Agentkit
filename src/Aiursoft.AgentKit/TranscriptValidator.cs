@@ -19,7 +19,13 @@ public static class TranscriptValidator
                 foreach (var result in results) if (!pending.Remove(result.Result.CallId)) throw new ArgumentException("Orphan or duplicate tool result.", nameof(messages));
             }
             if (message.Role == TranscriptRole.Assistant)
-                foreach (var call in message.Content.OfType<ToolCallBlock>()) if (!pending.Add(call.Call.Id)) throw new ArgumentException("Duplicate tool call id.", nameof(messages));
+            {
+                if (message.Content.Any(x => x is not (TextBlock or ThinkingBlock or ToolCallBlock)))
+                    throw new ArgumentException("Assistant messages can only contain text, thinking, or tool call blocks.", nameof(messages));
+                foreach (var call in message.Content.OfType<ToolCallBlock>())
+                    if (!pending.Add(call.Call.Id))
+                        throw new ArgumentException("Duplicate tool call id.", nameof(messages));
+            }
         }
         if (pending.Count != 0) throw new ArgumentException("Transcript contains incomplete historical calls.", nameof(messages));
     }
