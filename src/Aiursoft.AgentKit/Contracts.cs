@@ -33,6 +33,84 @@ public enum ApprovalBatchMode
     Checkpointed
 }
 
+public enum ThinkingMode
+{
+    /// <summary>Do not override provider or model default thinking behavior.</summary>
+    Default,
+    /// <summary>Explicitly disable model thinking/reasoning.</summary>
+    Disabled,
+    /// <summary>Explicitly enable model thinking/reasoning.</summary>
+    Enabled,
+    /// <summary>Allow the model to adaptively decide when and how much to think.</summary>
+    Adaptive
+}
+
+public enum ThinkingEffort
+{
+    Low,
+    Medium,
+    High,
+    Max
+}
+
+public sealed record AgentThinkingOptions(
+    ThinkingMode Mode = ThinkingMode.Default,
+    ThinkingEffort? Effort = null,
+    int? BudgetTokens = null)
+{
+    public int? ValidatedBudgetTokens => BudgetTokens is null or > 0
+        ? BudgetTokens
+        : throw new ArgumentOutOfRangeException(nameof(BudgetTokens), "BudgetTokens must be positive when specified.");
+}
+
+public sealed record AgentTokenUsage(
+    int InputTokens,
+    int OutputTokens,
+    int? CacheReadTokens = null,
+    int? CacheCreationTokens = null,
+    int? ReasoningTokens = null)
+{
+    public int TotalTokens => InputTokens + OutputTokens;
+
+    public static AgentTokenUsage operator +(AgentTokenUsage left, AgentTokenUsage right)
+    {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        return new AgentTokenUsage(
+            left.InputTokens + right.InputTokens,
+            left.OutputTokens + right.OutputTokens,
+            AddNullable(left.CacheReadTokens, right.CacheReadTokens),
+            AddNullable(left.CacheCreationTokens, right.CacheCreationTokens),
+            AddNullable(left.ReasoningTokens, right.ReasoningTokens));
+    }
+
+    private static int? AddNullable(int? left, int? right) =>
+        left is null && right is null ? null : (left ?? 0) + (right ?? 0);
+}
+
+public sealed record ContextCompactionContext(
+    IReadOnlyList<TranscriptMessage> Transcript,
+    int Iteration,
+    int MaxIterations,
+    int? LastInputTokens,
+    AgentTokenUsage? TotalUsage,
+    bool IsRecoveryAfterLengthLimit = false);
+
+public sealed record ContextCompactionResult(
+    IReadOnlyList<TranscriptMessage> Transcript,
+    string? Summary = null);
+
+public interface IContextCompactor
+{
+    /// <summary>
+    /// Optionally compacts the working transcript before a model call.
+    /// Return <see langword="null"/> when no compaction is needed.
+    /// </summary>
+    ValueTask<ContextCompactionResult?> CompactAsync(
+        ContextCompactionContext context,
+        CancellationToken cancellationToken);
+}
+
 public enum AgentRunOutcome
 {
     Completed,
@@ -58,7 +136,9 @@ public enum AgentRunEventKind
     ToolCallProposed,
     ToolExecutionStarted,
     ToolExecutionCompleted,
-    RunCompleted
+    RunCompleted,
+    AssistantThinking,
+    ContextCompacted
 }
 
 /// <summary>
@@ -77,7 +157,9 @@ public sealed record AgentRunEvent(
     string? ToolCallId = null,
     string? Error = null,
     ModelFailureKind? FailureKind = null,
-    string? FailureExceptionType = null)
+    string? FailureExceptionType = null,
+    int? MessagesBefore = null,
+    int? MessagesAfter = null)
 {
     public AgentRunEvent DeepCopy() => this with
     {
@@ -133,8 +215,17 @@ public sealed record AgentModelRequest
 {
     public IReadOnlyList<TranscriptMessage> Transcript { get; }
     public IReadOnlyList<ToolDefinition> Tools { get; }
+    public AgentThinkingOptions? Thinking { get; }
 
     public AgentModelRequest(IEnumerable<TranscriptMessage> transcript, IEnumerable<ToolDefinition> tools)
+        : this(transcript, tools, null)
+    {
+    }
+
+    public AgentModelRequest(
+        IEnumerable<TranscriptMessage> transcript,
+        IEnumerable<ToolDefinition> tools,
+        AgentThinkingOptions? thinking)
     {
         ArgumentNullException.ThrowIfNull(transcript);
         ArgumentNullException.ThrowIfNull(tools);
@@ -148,6 +239,7 @@ public sealed record AgentModelRequest
             .Select(descriptor => new ToolDefinition(descriptor!.Name, descriptor.Description, descriptor.InputSchema, descriptor.RequiresApproval))
             .OrderBy(descriptor => descriptor.Name, StringComparer.Ordinal)
             .ToArray();
+        Thinking = thinking;
     }
 }
 
@@ -155,17 +247,29 @@ public sealed record AgentModelResponse
 {
     public IReadOnlyList<AgentContentBlock> Content { get; }
     public AgentFinishReason FinishReason { get; }
+    public AgentTokenUsage? Usage { get; init; }
 
     public AgentModelResponse(IEnumerable<AgentContentBlock> content, AgentFinishReason finishReason = AgentFinishReason.Stop)
+        : this(content, finishReason, null)
+    {
+    }
+
+    public AgentModelResponse(
+        IEnumerable<AgentContentBlock> content,
+        AgentFinishReason finishReason,
+        AgentTokenUsage? usage)
     {
         ArgumentNullException.ThrowIfNull(content);
         var blocks = content.Cast<AgentContentBlock?>().ToArray();
         if (blocks.Any(block => block is null)) throw new ArgumentException("Content cannot contain null blocks.", nameof(content));
         Content = blocks.Select(block => ContentBlockCloner.DeepCopy(block!)).ToArray();
         FinishReason = finishReason;
+        Usage = usage;
     }
 
     public string Text => string.Concat(Content.OfType<TextBlock>().Select(block => block.Text));
+    public string Thinking => string.Concat(Content.OfType<ThinkingBlock>().Where(block => !string.IsNullOrEmpty(block.Text)).Select(block => block.Text));
+    public IReadOnlyList<ThinkingBlock> ThinkingBlocks => Content.OfType<ThinkingBlock>().Select(block => block with { }).ToArray();
     public IReadOnlyList<ToolCall> ToolCalls => Content.OfType<ToolCallBlock>().Select(block => block.Call.DeepCopy()).ToArray();
 }
 
@@ -175,7 +279,10 @@ public sealed record AgentRunOptions(
     Func<ToolCall, CancellationToken, ValueTask<ApprovalDecision>>? Approver = null,
     Func<AgentRunEvent, CancellationToken, ValueTask>? Observer = null,
     ApprovalBatchMode ApprovalMode = ApprovalBatchMode.Atomic,
-    Action<Exception, int>? OnModelException = null)
+    Action<Exception, int>? OnModelException = null,
+    AgentThinkingOptions? Thinking = null,
+    IContextCompactor? Compactor = null,
+    bool RetryOnLengthAfterCompaction = false)
 {
     public int Concurrency => MaxConcurrency > 0 ? MaxConcurrency : throw new ArgumentOutOfRangeException(nameof(MaxConcurrency));
     public int Iterations => MaxIterations > 0 ? MaxIterations : throw new ArgumentOutOfRangeException(nameof(MaxIterations));
@@ -213,7 +320,9 @@ public sealed record AgentRunCheckpoint(
     IReadOnlyList<ToolTrace> PriorTraces,
     int Iterations,
     int MaxIterations,
-    long LastEventSequence)
+    long LastEventSequence,
+    AgentTokenUsage? AccumulatedUsage = null,
+    int? LastInputTokens = null)
 {
     public AgentRunCheckpoint DeepCopy() => new(
         Transcript.Select(message => message.DeepCopy()).ToArray(),
@@ -222,7 +331,9 @@ public sealed record AgentRunCheckpoint(
         PriorTraces.ToArray(),
         Iterations,
         MaxIterations,
-        LastEventSequence);
+        LastEventSequence,
+        AccumulatedUsage,
+        LastInputTokens);
 }
 
 public sealed record AgentRunResult(
@@ -234,7 +345,9 @@ public sealed record AgentRunResult(
     IReadOnlyList<TranscriptMessage> Transcript,
     int Iterations,
     AgentRunCheckpoint? Checkpoint = null,
-    AgentRunFailure? Failure = null);
+    AgentRunFailure? Failure = null,
+    AgentTokenUsage? TotalUsage = null,
+    int? LastInputTokens = null);
 
 public interface IAgentRunner
 {

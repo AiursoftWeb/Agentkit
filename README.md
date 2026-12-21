@@ -50,7 +50,7 @@ dotnet add package Aiursoft.AgentKit
 <a name="packages-and-boundaries"></a>
 
 - **`Aiursoft.AgentKit`** — provider-neutral contracts, messages, cloning, and transcript validation. Its JSON contracts use `Newtonsoft.Json`.
-- **`Aiursoft.AgentKit.AgentRunner`** — the only runtime implementation: unified `BoundedAgentRunner` (`IResumableAgentRunner` via `AgentRunnerFactory.CreateBounded`) supporting orthogonal `ApprovalBatchMode.Atomic` and `ApprovalBatchMode.Checkpointed` flows with configurable concurrency and event observation.
+- **`Aiursoft.AgentKit.AgentRunner`** — the only runtime implementation: unified `BoundedAgentRunner` (`IResumableAgentRunner` via `AgentRunnerFactory.CreateBounded`) supporting orthogonal `ApprovalBatchMode.Atomic` and `ApprovalBatchMode.Checkpointed` flows, configurable concurrency, opt-in thinking options (`AgentThinkingOptions` / `ThinkingBlock`), token usage accounting (`AgentTokenUsage`), opt-in context compaction (`MicroContextCompactor`, `SlidingWindowContextCompactor`, `SummarizingContextCompactor`, `CompositeContextCompactor`), and event observation.
 - **`Aiursoft.AgentKit.Mcp`** — optional official .NET MCP SDK discovery and in-process invocation bridge. It preserves MCP-generated schemas and does not create a network MCP endpoint.
 - **`Aiursoft.AgentKit.Evaluator`** — deterministic domain-neutral JSON matching, evidence assertions, and configurable scoring.
 
