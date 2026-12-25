@@ -65,9 +65,11 @@ public static class AgentRunEvidenceAdapter
                 item.Iteration,
                 item.Trace.Duration,
                 item.Trace.CallId,
-                item.Result.Outcome))
+                item.Result.Outcome,
+                item.Trace.Error ?? item.Result.Error))
             .ToArray();
 
+        var thinking = ExtractThinkingBlocks(run.Transcript, effectiveOptions.TranscriptStartIndex);
         var valid = run.Outcome == AgentRunOutcome.Completed;
         return new EvaluationStepEvidence(
             identity.StepIndex,
@@ -79,7 +81,44 @@ public static class AgentRunEvidenceAdapter
             run.Iterations,
             elapsed,
             valid,
-            valid ? null : FormatFailureError(run));
+            valid ? null : FormatFailureError(run),
+            thinking.Count > 0 ? thinking : null,
+            run.TotalUsage,
+            run.Outcome,
+            run.Failure?.ModelFailureKind);
+    }
+
+    /// <summary>
+    /// Extracts non-empty plaintext <see cref="ThinkingBlock"/> text entries from assistant turns
+    /// starting at <paramref name="startIndex"/> in <paramref name="transcript"/>.
+    /// </summary>
+    public static IReadOnlyList<string> ExtractThinkingBlocks(
+        IReadOnlyList<TranscriptMessage> transcript,
+        int startIndex = 0)
+    {
+        ArgumentNullException.ThrowIfNull(transcript);
+        if (startIndex < 0 || startIndex > transcript.Count)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(startIndex),
+                $"Start index ({startIndex}) must be between 0 and {transcript.Count}.");
+        }
+
+        var blocks = new List<string>();
+        for (var messageIndex = startIndex; messageIndex < transcript.Count; messageIndex++)
+        {
+            var message = transcript[messageIndex];
+            if (message.Role != TranscriptRole.Assistant) continue;
+            foreach (var thinking in message.Content.OfType<ThinkingBlock>())
+            {
+                if (!string.IsNullOrWhiteSpace(thinking.Text))
+                {
+                    blocks.Add(thinking.Text);
+                }
+            }
+        }
+
+        return blocks.ToArray();
     }
 
     public static string FormatFailureError(AgentRunResult run)
