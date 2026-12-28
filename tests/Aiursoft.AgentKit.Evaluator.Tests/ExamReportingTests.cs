@@ -179,7 +179,7 @@ public sealed class ExamReportingTests
         Assert.AreEqual(100d, summary.Dimensions[1].MeanScore, 0.001);
 
         var passingReport = ExamReportBuilder.BuildSummaryReport(
-            DateTimeOffset.Parse("2026-12-25T10:00:00Z"),
+            new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero),
             failBelow: 70,
             [summary],
             scenarioHash: ExamReportBuilder.ComputeSha256Hash(new[] { "c1" }),
@@ -187,7 +187,7 @@ public sealed class ExamReportingTests
         Assert.IsTrue(passingReport.Passed);
 
         var failingReport = ExamReportBuilder.BuildSummaryReport(
-            DateTimeOffset.Parse("2026-12-25T10:00:00Z"),
+            new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero),
             failBelow: 75,
             [summary]);
         Assert.IsFalse(failingReport.Passed);
@@ -324,7 +324,7 @@ public sealed class ExamReportingTests
         var summaryHtml = ExamReportRenderer.RenderSummaryHtml(
             new SummaryReport(
                 "1.0",
-                DateTimeOffset.Parse("2026-12-25T10:00:00Z"),
+                new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero),
                 70,
                 Passed: false,
                 [
@@ -359,7 +359,7 @@ public sealed class ExamReportingTests
         var tempRoot = Path.Combine(Path.GetTempPath(), $"agentkit-eval-report-{Guid.NewGuid():N}");
         try
         {
-            var startedAt = DateTimeOffset.Parse("2026-12-25T09:30:00Z");
+            var startedAt = new DateTimeOffset(2026, 12, 25, 9, 30, 0, TimeSpan.Zero);
             var git = new GitMetadata("A4477621234567890", "master", Dirty: true);
 
             var runDir1 = ExamRunDirectory.Reserve(tempRoot, startedAt, git);
