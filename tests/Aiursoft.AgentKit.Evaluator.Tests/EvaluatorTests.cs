@@ -204,11 +204,69 @@ public sealed class EvaluatorTests
             TimeSpan.FromMilliseconds(5));
 
         Assert.IsFalse(evidence.Valid);
+        Assert.AreEqual(AgentRunOutcome.ModelFailure, evidence.Outcome);
+        Assert.AreEqual(ModelFailureKind.ClientException, evidence.FailureKind);
         Assert.IsNotNull(evidence.Error);
         StringAssert.Contains(evidence.Error, "ModelFailure");
         StringAssert.Contains(evidence.Error, "ClientException");
         StringAssert.Contains(evidence.Error, nameof(InvalidOperationException));
         StringAssert.Contains(evidence.Error, "400 Bad Request: max_tokens exceeded");
+    }
+
+    [TestMethod]
+    public async Task AgentRunEvidenceCapturesThinkingTokenUsageOutcomeAndToolError()
+    {
+        var initialMessages = new[]
+        {
+            TranscriptMessage.User("Prior turn"),
+            TranscriptMessage.Assistant([new ThinkingBlock("Prior thinking should be excluded"), new TextBlock("Prior reply")]),
+            TranscriptMessage.User("Current turn")
+        };
+        var call = new ToolCall("fail-1", "broken", JToken.FromObject(new { id = 42 }));
+        var model = new ScriptedModel(
+            new AgentModelResponse(
+                [
+                    new ThinkingBlock("Plan tool lookup"),
+                    new ThinkingBlock(RedactedData: "opaque-redacted-token"),
+                    new ToolCallBlock(call)
+                ],
+                AgentFinishReason.ToolCalls,
+                new AgentTokenUsage(100, 25, CacheReadTokens: 10, ReasoningTokens: 15)),
+            new AgentModelResponse(
+                [
+                    new ThinkingBlock("   "),
+                    new ThinkingBlock("Summarize after tool failure"),
+                    new TextBlock("Handled gracefully")
+                ],
+                AgentFinishReason.Stop,
+                new AgentTokenUsage(120, 30, ReasoningTokens: 12)));
+
+        var run = await AgentRunnerFactory.CreateBounded(model).RunAsync(
+            new AgentRunRequest(initialMessages, [new FailingTool("broken")]));
+
+        var evidence = AgentRunEvidenceAdapter.ToStepEvidence(
+            new EvaluationStepIdentity(1, "user", "ctx"),
+            run,
+            JToken.Parse("{\"ok\":true}"),
+            TimeSpan.FromMilliseconds(25),
+            new AgentRunEvidenceOptions(TranscriptStartIndex: initialMessages.Length));
+
+        Assert.IsTrue(evidence.Valid);
+        Assert.AreEqual(AgentRunOutcome.Completed, evidence.Outcome);
+        Assert.IsNull(evidence.FailureKind);
+        Assert.IsNotNull(evidence.Thinking);
+        CollectionAssert.AreEqual(
+            new[] { "Plan tool lookup", "Summarize after tool failure" },
+            evidence.Thinking.ToArray());
+        Assert.IsNotNull(evidence.Usage);
+        Assert.AreEqual(220, evidence.Usage.InputTokens);
+        Assert.AreEqual(55, evidence.Usage.OutputTokens);
+        Assert.AreEqual(10, evidence.Usage.CacheReadTokens);
+        Assert.AreEqual(27, evidence.Usage.ReasoningTokens);
+
+        var trace = evidence.Tools.Single();
+        Assert.AreEqual(ToolOutcome.Failed, trace.Outcome);
+        Assert.AreEqual("tool exploded", trace.Error);
     }
 
     [TestMethod]
@@ -270,6 +328,13 @@ public sealed class EvaluatorTests
         private readonly Queue<AgentModelResponse> responses = new(responses);
         public ValueTask<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken cancellationToken) =>
             ValueTask.FromResult(responses.Dequeue());
+    }
+
+    private sealed class FailingTool(string name) : IAgentTool
+    {
+        public ToolDefinition Definition { get; } = new(name, name);
+        public ValueTask<JToken> ExecuteAsync(JToken arguments, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("tool exploded");
     }
 
     private sealed class FailingModel : IAgentModelClient

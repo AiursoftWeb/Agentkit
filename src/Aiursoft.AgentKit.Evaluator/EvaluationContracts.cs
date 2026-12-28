@@ -54,7 +54,8 @@ public sealed record EvaluationToolTrace(
     int Iteration,
     TimeSpan Elapsed,
     string? CallId = null,
-    ToolOutcome? Outcome = null);
+    ToolOutcome? Outcome = null,
+    string? Error = null);
 
 public sealed record EvaluationStepEvidence(
     int StepIndex,
@@ -66,7 +67,11 @@ public sealed record EvaluationStepEvidence(
     int IterationCount,
     TimeSpan Elapsed,
     bool Valid = true,
-    string? Error = null);
+    string? Error = null,
+    IReadOnlyList<string>? Thinking = null,
+    AgentTokenUsage? Usage = null,
+    AgentRunOutcome? Outcome = null,
+    ModelFailureKind? FailureKind = null);
 
 public sealed record EvaluationEvidence(
     IReadOnlyList<EvaluationStepEvidence> Steps,
